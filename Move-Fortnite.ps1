@@ -66,6 +66,16 @@ $ErrorActionPreference = "Stop"
 # Helpers
 # ---------------------------------------------------------------------------
 
+function Stop-WithMessage {
+    # Write-Error under "ErrorActionPreference = Stop" terminates immediately and buries
+    # the message in a stack trace, so guidance the user needs to act on is printed
+    # plainly to the error stream instead.
+    param ([string]$Message)
+
+    [Console]::Error.WriteLine("ERROR: $Message")
+    exit 1
+}
+
 function Get-CommonAppDataPath {
     if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
         return $env:ProgramData
@@ -75,22 +85,35 @@ function Get-CommonAppDataPath {
 
 function Get-EpicDataPath {
     # The launcher records its own data directory here; treat it as authoritative so a
-    # relocated or non-default install is still found.
-    $registryKeys = @(
-        "HKLM:\SOFTWARE\Epic Games\EpicGamesLauncher",
-        "HKLM:\SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher"
+    # relocated or non-default install is still found. Both registry views are opened
+    # explicitly: a 32-bit PowerShell host is silently redirected to WOW6432Node, so
+    # reading "HKLM:\SOFTWARE\..." through the provider would miss a 64-bit-only key.
+    $views = @(
+        [Microsoft.Win32.RegistryView]::Registry64,
+        [Microsoft.Win32.RegistryView]::Registry32
     )
 
-    foreach ($key in $registryKeys) {
+    foreach ($view in $views) {
+        $baseKey = $null
+        $subKey = $null
         try {
-            $value = (Get-ItemProperty -Path $key -Name "AppDataPath" -ErrorAction Stop).AppDataPath
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                [Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            $subKey = $baseKey.OpenSubKey("SOFTWARE\Epic Games\EpicGamesLauncher")
+
+            if ($subKey) {
+                $value = $subKey.GetValue("AppDataPath")
+                if ($value -is [string] -and -not [string]::IsNullOrWhiteSpace($value)) {
+                    return $value.TrimEnd("\", "/")
+                }
+            }
         }
         catch {
-            continue
+            # Fall through to the next view, then to the ProgramData default.
         }
-
-        if (-not [string]::IsNullOrWhiteSpace($value)) {
-            return $value.TrimEnd("\", "/")
+        finally {
+            if ($subKey) { $subKey.Close() }
+            if ($baseKey) { $baseKey.Close() }
         }
     }
 
@@ -138,13 +161,16 @@ function Split-IntoSegments {
 }
 
 function New-PathPattern {
-    # Matches the path with any separator style, but only when it ends on a real path
-    # boundary so "...\Fortnite" does not match inside "...\FortniteBackup".
+    # Matches the path in any separator style, but only when it ends on a real path
+    # boundary. The boundary deliberately excludes whitespace: allowing it would let a
+    # truncated "I:\Games\Rocket" match inside "I:\Games\Rocket League" and silently
+    # rewrite an unrelated game. Failing to match is the safer outcome, because the
+    # caller is then shown the install locations actually on record.
     param ([string[]]$Segments)
 
     $escaped = @($Segments | ForEach-Object { [regex]::Escape($_) })
     $separator = '(?<sep>\\{1,2}|/)'
-    $boundary = '(?=\\{1,2}|/|"|\s|$)'
+    $boundary = '(?=\\{1,2}|/|"|$)'
 
     return (($escaped -join $separator) + $boundary)
 }
@@ -186,6 +212,18 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function ConvertFrom-ManifestJson {
+    # Returns $null instead of throwing, so one unreadable manifest cannot abort the run.
+    param ([string]$Path)
+
+    try {
+        return (Read-TextFileWithBom -Path $Path).Text | ConvertFrom-Json
+    }
+    catch {
+        return $null
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Validate input paths
 # ---------------------------------------------------------------------------
@@ -195,13 +233,11 @@ $NewPath = $NewPath.Trim().TrimEnd("\", "/")
 
 foreach ($pathInfo in @(@{ Name = "OldPath"; Value = $OldPath }, @{ Name = "NewPath"; Value = $NewPath })) {
     if ($pathInfo.Value -match '^[\\/]{2}') {
-        Write-Error "$($pathInfo.Name) is a UNC path. The Epic Games Launcher does not support network installs, and rewriting one here would corrupt the manifest."
-        exit 1
+        Stop-WithMessage "$($pathInfo.Name) is a UNC path. The Epic Games Launcher does not support network installs, and rewriting one here would corrupt the manifest."
     }
 
     if (-not [System.IO.Path]::IsPathRooted($pathInfo.Value)) {
-        Write-Error "$($pathInfo.Name) must be a full rooted path (e.g. 'G:\Games\PC\Fortnite'), got '$($pathInfo.Value)'."
-        exit 1
+        Stop-WithMessage "$($pathInfo.Name) must be a full rooted path (e.g. 'G:\Games\PC\Fortnite'), got '$($pathInfo.Value)'."
     }
 }
 
@@ -209,13 +245,11 @@ $oldSegments = Split-IntoSegments -Path $OldPath
 $newSegments = Split-IntoSegments -Path $NewPath
 
 if ($oldSegments.Count -lt 2) {
-    Write-Error "OldPath must point at a folder, not a drive root: '$OldPath'."
-    exit 1
+    Stop-WithMessage "OldPath must point at a folder, not a drive root: '$OldPath'."
 }
 
 if ($newSegments.Count -lt 2) {
-    Write-Error "NewPath must point at a folder, not a drive root: '$NewPath'."
-    exit 1
+    Stop-WithMessage "NewPath must point at a folder, not a drive root: '$NewPath'."
 }
 
 if ($OldPath -eq $NewPath) {
@@ -228,8 +262,7 @@ if ($OldPath -eq $NewPath) {
 # ---------------------------------------------------------------------------
 
 if (-not (Test-IsAdministrator)) {
-    Write-Error "This script must be run as Administrator -- the launcher's manifests live in a protected directory."
-    exit 1
+    Stop-WithMessage "This script must be run as Administrator -- the launcher's manifests live in a protected directory."
 }
 
 $launcherProcesses = @(Get-Process -Name "EpicGamesLauncher", "EpicWebHelper" -ErrorAction SilentlyContinue)
@@ -238,8 +271,7 @@ if ($launcherProcesses.Count -gt 0) {
         Write-Warning "Epic Games Launcher is running. Continuing because -Force was specified; it may overwrite these edits on exit."
     }
     else {
-        Write-Error "Epic Games Launcher is running (check the system tray). Quit it first, or pass -Force to override."
-        exit 1
+        Stop-WithMessage "Epic Games Launcher is running (check the system tray). Quit it first, or pass -Force to override."
     }
 }
 
@@ -248,8 +280,7 @@ if (-not (Test-Path -LiteralPath $NewPath -PathType Container)) {
         Write-Warning "New path does not exist: $NewPath (continuing because -Force was specified)."
     }
     else {
-        Write-Error "New path does not exist: $NewPath. Move the game folder there first, or pass -Force to override."
-        exit 1
+        Stop-WithMessage "New path does not exist: $NewPath. Move the game folder there first, or pass -Force to override."
     }
 }
 
@@ -261,31 +292,31 @@ $epicDataPath = Get-EpicDataPath
 
 if ([string]::IsNullOrWhiteSpace($ManifestDirectory)) {
     if ([string]::IsNullOrWhiteSpace($epicDataPath)) {
-        Write-Error "Could not determine the Epic Games Launcher data directory. Pass -ManifestDirectory explicitly."
-        exit 1
+        Stop-WithMessage "Could not determine the Epic Games Launcher data directory. Pass -ManifestDirectory explicitly."
     }
     $ManifestDirectory = Join-Path $epicDataPath "Manifests"
 }
 
 if (-not (Test-Path -LiteralPath $ManifestDirectory -PathType Container)) {
-    Write-Error "Manifest directory not found: $ManifestDirectory"
-    exit 1
+    Stop-WithMessage "Manifest directory not found: $ManifestDirectory"
 }
 
 if ([string]::IsNullOrWhiteSpace($LauncherInstalledDat)) {
     $LauncherInstalledDat = Get-LauncherInstalledDatPath -EpicDataPath $epicDataPath
 }
 elseif (-not (Test-Path -LiteralPath $LauncherInstalledDat -PathType Leaf)) {
-    Write-Error "LauncherInstalled.dat not found: $LauncherInstalledDat"
-    exit 1
+    Stop-WithMessage "LauncherInstalled.dat not found: $LauncherInstalledDat"
 }
 
 Write-Verbose "Manifest directory: $ManifestDirectory"
 Write-Verbose "LauncherInstalled.dat: $LauncherInstalledDat"
 
+$manifestFiles = @(Get-ChildItem -LiteralPath $ManifestDirectory -Filter "*.item" -File)
+
 $targetFiles = New-Object System.Collections.Generic.List[string]
-Get-ChildItem -LiteralPath $ManifestDirectory -Filter "*.item" -File |
-    ForEach-Object { $targetFiles.Add($_.FullName) }
+foreach ($manifestFile in $manifestFiles) {
+    $targetFiles.Add($manifestFile.FullName)
+}
 
 if ($LauncherInstalledDat) {
     $targetFiles.Add($LauncherInstalledDat)
@@ -331,6 +362,7 @@ if (-not $NoBackup -and [string]::IsNullOrWhiteSpace($BackupDirectory)) {
 
 $updatedFiles = 0
 $totalReplacements = 0
+$affected = New-Object System.Collections.Generic.List[object]
 
 foreach ($file in $targetFiles) {
     $fileContent = Read-TextFileWithBom -Path $file
@@ -341,6 +373,19 @@ foreach ($file in $targetFiles) {
     }
 
     $name = Split-Path -Path $file -Leaf
+
+    # Capture what the manifest claimed before the rewrite, for the post-move checks.
+    if ([System.IO.Path]::GetExtension($file) -eq ".item") {
+        $manifest = ConvertFrom-ManifestJson -Path $file
+        if ($manifest -and -not [string]::IsNullOrWhiteSpace($manifest.InstallLocation)) {
+            $affected.Add([pscustomobject]@{
+                DisplayName        = $manifest.DisplayName
+                OldInstallLocation = $manifest.InstallLocation
+                NewInstallLocation = $regex.Replace($manifest.InstallLocation, $evaluator)
+                MandatoryFolder    = $manifest.MandatoryAppFolderName
+            })
+        }
+    }
 
     if (-not $PSCmdlet.ShouldProcess($file, "Replace $matchCount path reference(s)")) {
         Write-Host "Would update: $name ($matchCount reference(s))"
@@ -373,13 +418,13 @@ if ($updatedFiles -eq 0) {
     Write-Warning "No files reference the old path '$OldPath'."
     Write-Warning "Install locations currently recorded in $ManifestDirectory :"
 
-    Get-ChildItem -LiteralPath $ManifestDirectory -Filter "*.item" -File | ForEach-Object {
-        try {
-            $manifest = (Read-TextFileWithBom -Path $_.FullName).Text | ConvertFrom-Json
+    foreach ($manifestFile in $manifestFiles) {
+        $manifest = ConvertFrom-ManifestJson -Path $manifestFile.FullName
+        if ($manifest) {
             Write-Warning ("  {0,-24} {1}" -f $manifest.DisplayName, $manifest.InstallLocation)
         }
-        catch {
-            Write-Warning "  $($_.Name) (could not be parsed)"
+        else {
+            Write-Warning "  $($manifestFile.Name) (could not be parsed)"
         }
     }
 
@@ -387,27 +432,34 @@ if ($updatedFiles -eq 0) {
     exit 0
 }
 
-# The launcher refuses to load a game whose folder name no longer matches the manifest.
-$expectedFolder = $newSegments[-1]
-Get-ChildItem -LiteralPath $ManifestDirectory -Filter "*.item" -File | ForEach-Object {
-    try {
-        $manifest = (Read-TextFileWithBom -Path $_.FullName).Text | ConvertFrom-Json
-    }
-    catch {
-        return
+foreach ($entry in $affected) {
+    $oldLeaf = Split-Path -Path $entry.OldInstallLocation -Leaf
+    $newLeaf = Split-Path -Path $entry.NewInstallLocation -Leaf
+
+    # MandatoryAppFolderName only constrains the install folder when it already matched
+    # it. DLC entries store an unrelated catalog id there, so comparing blindly would
+    # produce a false warning on every move.
+    if (-not [string]::IsNullOrWhiteSpace($entry.MandatoryFolder) -and
+        $entry.MandatoryFolder -eq $oldLeaf -and
+        $entry.MandatoryFolder -ne $newLeaf) {
+        Write-Warning "$($entry.DisplayName) was installed in a folder named '$oldLeaf', but the new path ends in '$newLeaf'. Rename the folder to '$oldLeaf' or the launcher may not find the install."
     }
 
-    if ($manifest.InstallLocation -notmatch [regex]::Escape($NewPath)) {
-        return
-    }
-
-    $mandatory = $manifest.MandatoryAppFolderName
-    if (-not [string]::IsNullOrWhiteSpace($mandatory) -and $mandatory -ne $expectedFolder) {
-        Write-Warning "$($manifest.DisplayName) expects its folder to be named '$mandatory', but the new path ends in '$expectedFolder'. Rename the folder or the launcher may not find the install."
+    # .egstore is hidden, so copy tools routinely skip it -- and without it the launcher
+    # treats the install as absent and re-downloads.
+    $egstore = Join-Path $entry.NewInstallLocation ".egstore"
+    if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $egstore -PathType Container)) {
+        Write-Warning "$($entry.DisplayName): no .egstore folder at $($entry.NewInstallLocation). It is hidden and often missed when copying -- without it the launcher will re-download."
     }
 }
 
 Write-Host ""
+
+if ($WhatIfPreference) {
+    Write-Host "Would update $totalReplacements reference(s) across $updatedFiles file(s). No changes were made."
+    exit 0
+}
+
 Write-Host "Updated $totalReplacements reference(s) across $updatedFiles file(s)."
 
 if (-not $NoBackup -and (Test-Path -LiteralPath $BackupDirectory)) {

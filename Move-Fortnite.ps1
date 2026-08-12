@@ -112,9 +112,9 @@
 .EXAMPLE
     .\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite" -FromBackup "$env:LOCALAPPDATA\Move-Fortnite\Purge\20260812-131500"
 .NOTES
-    Run this script as Administrator. The Epic Games Launcher must NOT be running -- for
-    purge that includes EpicOnlineServicesUserHelper, which owns the .egi records and
-    rewrites them on exit.
+    Run this script as Administrator. The Epic Games Launcher must NOT be running in any
+    mode: the check covers EpicGamesLauncher, EpicWebHelper and EpicOnlineServicesUserHelper,
+    that last one because it owns the .egi records and rewrites them as it exits.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = "Move")]

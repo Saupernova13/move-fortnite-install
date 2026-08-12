@@ -163,18 +163,18 @@ All three records are stamped with the same revision value, in the format Epic u
 | `-NewPath` | Move | Required. The new installation path. |
 | `-Purge` | Purge | Required. Remove all launcher records for `-AppName`. |
 | `-AppName` | Purge | Title to purge. Defaults to `Fortnite`. |
-| `-InstallHelperDirectory` | Purge | Override the EOS `InstalledItems` directory holding the `.egi` records. Accepts more than one. Auto-discovered by default. |
 | `-ClearWebCache` | Purge | Also delete the launcher's webcache folders. Off by default -- the cache is launcher-wide and clearing it can sign you out. Use it only if the library tile still shows the game after a restart. |
 | `-Merge` | Merge | Required. Install folder, or any file inside it. The root is found by walking up to `.egstore`. |
 | `-FromBackup` | Merge | A backup folder written by `-Purge`. Restores the original records verbatim instead of synthesising them. |
 | `-DisplayName` | Merge | Library name to record. Defaults to the app name in the build manifest, which for some titles is an opaque id. |
 | `-AllowDuplicate` | Merge | Register even though a record already exists. Not covered by `-Force`, on purpose. |
-| `-ManifestDirectory` | Both | Override the launcher's `Manifests` directory. Auto-detected by default. In purge mode the sibling caches resolve from it. |
-| `-LauncherInstalledDat` | Both | Override the path to `LauncherInstalled.dat`. Auto-detected by default. |
-| `-BackupDirectory` | Both | Where to save original copies. Defaults to a timestamped folder under `%LOCALAPPDATA%`. |
-| `-NoBackup` | Both | Skip writing backups. |
-| `-Force` | Both | Proceed even if the launcher is running, or (move) if the new path does not exist. |
-| `-WhatIf` | Both | Show what would change without modifying anything. |
+| `-InstallHelperDirectory` | Purge, Merge | Override the EOS `InstalledItems` directory holding the `.egi` records. Purge accepts more than one and scans them all; merge writes to the first. Auto-discovered by default. |
+| `-ManifestDirectory` | All | Override the launcher's `Manifests` directory. Auto-detected by default. In purge mode the sibling caches (`SDMeta`, `ManifestTemp`, `DownloadManager`) resolve from it too, so an override cannot reach the live install. |
+| `-LauncherInstalledDat` | All | Override the path to `LauncherInstalled.dat`. Auto-detected by default. |
+| `-BackupDirectory` | All | Where to save original copies. Defaults to a timestamped folder under `%LOCALAPPDATA%\Move-Fortnite\`, in a `Backups`, `Purge` or `Merge` subfolder per mode. |
+| `-NoBackup` | All | Skip writing backups. |
+| `-Force` | All | Proceed even if Epic is running, or (move) if the new path does not exist. Does **not** bypass merge's duplicate-record guard -- that is `-AllowDuplicate`. |
+| `-WhatIf` | All | Show what would change without modifying anything. |
 
 ## How it works
 
@@ -192,4 +192,4 @@ Every mode backs up each file it changes or removes before touching it, unless `
 
 - Windows PowerShell 5.1 or later
 - Administrator rights (the records live under protected directories)
-- Epic Games Launcher must not be running. For purge this includes `EpicOnlineServicesUserHelper`, which owns the `.egi` records and rewrites them on exit -- the script checks for it and refuses to run until it is gone.
+- Epic Games Launcher must not be running, in any mode. The check covers `EpicGamesLauncher`, `EpicWebHelper` and `EpicOnlineServicesUserHelper` -- that last one owns the `.egi` records and rewrites them as it exits, so leaving it running would quietly undo the edits the moment you quit the launcher. The script refuses to run until all three are gone.

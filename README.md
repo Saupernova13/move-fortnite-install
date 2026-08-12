@@ -1,11 +1,12 @@
 # Move-Fortnite
 
-A PowerShell script for Epic Games Launcher bookkeeping. It has two modes:
+A PowerShell script for Epic Games Launcher bookkeeping. It has three modes:
 
 - **Move** -- update the launcher's records after you relocate a game, avoiding a full re-download.
 - **Purge** -- remove every record the launcher holds for a game, so it stops believing the game was ever installed.
+- **Merge** -- the inverse: register a copy of a game you already have, so the launcher shows it as installed instead of offering to download it.
 
-Neither mode reads, moves or deletes game files. Despite the name, both work for any Epic game -- move matches on paths, purge matches on the title.
+No mode ever moves or deletes game files. Despite the name, all three work for any Epic game -- move matches on paths, purge matches on the title, merge reads the identity out of the copy itself.
 
 ## Move
 
@@ -98,6 +99,62 @@ Those survive a manifest deletion. On the next start the launcher reads them, fi
 - `-AppName` is matched literally and case-insensitively against display names, app names, artifact ids, build versions and manifest URLs. A single-word title like `Fortnite` matches everywhere. For a multi-word title, the spaced display name will not match a squashed path form (`Rocket League` vs `RocketLeague/Binaries/...`), so preview with `-WhatIf` and check the list.
 - Content and DLC entries carry opaque ids that name nothing. They are claimed by association -- anything sharing a matched install location or installation id is included -- which is how "Fortnite Save the World Content" gets caught.
 
+## Merge
+
+Use this when you have the game on disk but the launcher does not know about it -- a fresh launcher install, a copy restored from a backup or another PC, or the state left behind by `-Purge`.
+
+Point it at the install folder, or at any file inside it. The game executable is the obvious thing to hand it:
+
+```powershell
+.\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe"
+```
+
+Either of these does the same thing -- the install root is found by walking up to the `.egstore` folder:
+
+```powershell
+.\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite"
+.\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite" -WhatIf
+```
+
+Afterwards, start the launcher: the title shows as installed and the button reads **Launch**.
+
+### .egstore is required
+
+Merge reads the copy's own `.egstore` folder -- the hidden directory Epic writes inside every install. It contains:
+
+- `<id>.manifest` -- the build manifest, which is how the launcher identifies an install. It carries the app name, the exact build version and the launch executable.
+- `<id>.mancpn` -- the catalog namespace and item id that tie the install to your account's entitlement.
+
+**Neither can be reconstructed from the game files.** A copy made without hidden files cannot be merged, and the script says so rather than writing a broken record. If that happens, copy the folder again with hidden files included.
+
+Because `.egstore` is hidden, it is the thing most often lost when people copy a game folder by hand -- which is also why a moved install so often triggers a surprise re-download.
+
+### Round-tripping a purge
+
+`-Purge` writes a backup of every record it removes. Hand that folder back to merge and the original records are restored verbatim and repointed at wherever the game now lives:
+
+```powershell
+.\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite" -FromBackup "$env:LOCALAPPDATA\Move-Fortnite\Purge\20260812-131500"
+```
+
+This is strictly better than synthesis when it is available. The build manifest does not carry everything Epic's records held -- install tags, install components, CDN base URLs, ignored process names, DLC expectations -- so a synthesised record is a good reconstruction rather than a byte-perfect one, and the launcher may run a verification pass before letting you play. A restore from backup keeps all of it, including content entries like "Fortnite Save the World" whose catalog identity is not recoverable from the copy alone (they ship without a `.mancpn`).
+
+### What merge writes
+
+| Record | Location |
+| --- | --- |
+| Launcher manifest | `Data\Manifests\<id>.item` |
+| EOS install record | `EpicOnlineServicesShared\InstallHelper\InstalledItems\<id>.egi` |
+| Library entry | `LauncherInstalled.dat` |
+| Helper revision | `...\InstalledItems\Revision.json`, created if absent |
+
+All three records are stamped with the same revision value, in the format Epic uses: a 16-hex tick count followed by the 16-hex revision number. Only the application itself is added to the library list -- content entries are registered but not listed, matching what Epic does.
+
+### Guard rails
+
+- Merge **refuses** if the launcher already has a record for the game, because two records for one title is precisely what wedges the launcher into a stuck "Repair". Purge the old record first. This is deliberately *not* covered by `-Force`, which only overrides the process and path checks; the dedicated `-AllowDuplicate` exists if you really mean it.
+- If the launch executable named by the manifest is missing from the folder, merge warns that the copy looks incomplete.
+
 ## Parameters
 
 | Parameter | Mode | Description |
@@ -108,6 +165,10 @@ Those survive a manifest deletion. On the next start the launcher reads them, fi
 | `-AppName` | Purge | Title to purge. Defaults to `Fortnite`. |
 | `-InstallHelperDirectory` | Purge | Override the EOS `InstalledItems` directory holding the `.egi` records. Accepts more than one. Auto-discovered by default. |
 | `-ClearWebCache` | Purge | Also delete the launcher's webcache folders. Off by default -- the cache is launcher-wide and clearing it can sign you out. Use it only if the library tile still shows the game after a restart. |
+| `-Merge` | Merge | Required. Install folder, or any file inside it. The root is found by walking up to `.egstore`. |
+| `-FromBackup` | Merge | A backup folder written by `-Purge`. Restores the original records verbatim instead of synthesising them. |
+| `-DisplayName` | Merge | Library name to record. Defaults to the app name in the build manifest, which for some titles is an opaque id. |
+| `-AllowDuplicate` | Merge | Register even though a record already exists. Not covered by `-Force`, on purpose. |
 | `-ManifestDirectory` | Both | Override the launcher's `Manifests` directory. Auto-detected by default. In purge mode the sibling caches resolve from it. |
 | `-LauncherInstalledDat` | Both | Override the path to `LauncherInstalled.dat`. Auto-detected by default. |
 | `-BackupDirectory` | Both | Where to save original copies. Defaults to a timestamped folder under `%LOCALAPPDATA%`. |
@@ -121,9 +182,11 @@ Nothing is hardcoded. The `Manifests` directory is read from the launcher's own 
 
 For move, the launcher records a game's install path in the `.item` manifests and in `LauncherInstalled.dat`, and both are updated. These files are JSON, so a separator can appear as an escaped backslash (`D:\\Games`), a forward slash (`D:/Games`), or a plain backslash -- and Epic mixes styles within a single value. All three are matched, and each replacement is written back in the style it replaced, so the file's existing formatting survives. Matches must land on a path boundary, so `...\Fortnite` will not corrupt a sibling `...\FortniteBackup`.
 
+For merge, the build manifest inside `.egstore` is read directly. Modern ones are Epic's binary BPS format (magic `0x44BEC00C`, optionally zlib-compressed); older ones are plain JSON. Both are handled, and only the leading metadata block is parsed -- the chunk and file lists that make up the bulk of the file are never read.
+
 Files are written as UTF-8 with no BOM, matching what Epic writes. (Windows PowerShell's `-Encoding UTF8` adds a BOM, which can break the launcher's parser.)
 
-Both modes back up every file they change or remove before touching it, unless `-NoBackup` is passed.
+Every mode backs up each file it changes or removes before touching it, unless `-NoBackup` is passed.
 
 ## Requirements
 

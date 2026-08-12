@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Repoints Epic Games Launcher records after a game is moved, or purges a game's records outright.
+    Repoints, removes or recreates a game's Epic Games Launcher records.
 .DESCRIPTION
-    Two modes. Neither ever reads, moves or deletes game files -- both only edit the
+    Three modes. None of them ever moves or deletes game files -- they only edit the
     launcher's own bookkeeping.
 
     MOVE (default). After physically moving an Epic game installation directory, the
@@ -34,7 +34,23 @@
     (overlay/service/support .egi), and the launcher-wide EMS config, store Catalog and
     ContentCache artwork -- none of which record an installation.
 
-    Despite the name, both modes work for any Epic game, not just Fortnite.
+    MERGE (-Merge <path>). The inverse of purge: takes a copy of a game you already have on
+    disk and registers it, so a launcher that has no record of it -- a fresh install, or one
+    just purged -- shows it as installed rather than offering to download it.
+
+    Merge depends on the hidden .egstore folder inside the copy. It holds the build manifest
+    the launcher identifies an install by, and it cannot be reconstructed from the game files,
+    so a copy made without hidden files cannot be merged. Identity is read from the manifest
+    (app name, build version, launch executable) and from the .mancpn beside it (the catalog
+    ids that tie the install to the account entitlement). From those, merge writes the .item
+    manifest, the .egi record and the LauncherInstalled.dat entry.
+
+    Records rebuilt this way carry what the copy knows, not everything Epic's own records held
+    (install tags, components and CDN URLs are not in the manifest), so the launcher may run a
+    verification pass. Passing -FromBackup with a folder written by -Purge avoids that
+    entirely, restoring the original records verbatim.
+
+    Despite the name, all three modes work for any Epic game, not just Fortnite.
 .PARAMETER OldPath
     Move mode. The original (old) installation path, e.g. "I:\Games\PC\Fortnite\Fortnite"
 .PARAMETER NewPath
@@ -52,6 +68,20 @@
     Purge mode. Also delete the launcher's webcache folders. Off by default because the
     cache is launcher-wide and clearing it can sign you out; use it only if the library
     tile still shows the purged game after a restart.
+.PARAMETER Merge
+    Merge mode. Register an existing copy of a game with the launcher. Pass the install
+    folder, or any file inside it (the game executable is the obvious one) -- the folder is
+    found by walking up to the hidden .egstore directory.
+.PARAMETER FromBackup
+    Merge mode. A backup folder written by -Purge. Its .item and .egi records are restored
+    verbatim and repointed at the new location, which is exact where synthesis has to guess.
+.PARAMETER DisplayName
+    Merge mode. Library name to record. Defaults to the app name inside the build manifest,
+    which for some titles is an opaque id.
+.PARAMETER AllowDuplicate
+    Merge mode. Register even though the launcher already has a record for the game. Not
+    covered by -Force on purpose: two records for one game is what wedges the launcher into
+    a stuck "Repair". Purge the old record instead unless you know why you want both.
 .PARAMETER ManifestDirectory
     Optional override for the launcher's Manifests directory. By default it is read from
     the launcher's AppDataPath registry value, falling back to %ProgramData%.
@@ -75,6 +105,12 @@
     .\Move-Fortnite.ps1 -Purge -WhatIf
 .EXAMPLE
     .\Move-Fortnite.ps1 -Purge -AppName "Rocket League"
+.EXAMPLE
+    .\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe"
+.EXAMPLE
+    .\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite" -WhatIf
+.EXAMPLE
+    .\Move-Fortnite.ps1 -Merge "G:\Games\PC\Fortnite" -FromBackup "$env:LOCALAPPDATA\Move-Fortnite\Purge\20260812-131500"
 .NOTES
     Run this script as Administrator. The Epic Games Launcher must NOT be running -- for
     purge that includes EpicOnlineServicesUserHelper, which owns the .egi records and
@@ -98,7 +134,21 @@ param (
     [ValidateNotNullOrEmpty()]
     [string]$AppName = "Fortnite",
 
+    [Parameter(Mandatory = $true, ParameterSetName = "Merge")]
+    [ValidateNotNullOrEmpty()]
+    [string]$Merge,
+
+    [Parameter(ParameterSetName = "Merge")]
+    [string]$FromBackup,
+
+    [Parameter(ParameterSetName = "Merge")]
+    [string]$DisplayName,
+
+    [Parameter(ParameterSetName = "Merge")]
+    [switch]$AllowDuplicate,
+
     [Parameter(ParameterSetName = "Purge")]
+    [Parameter(ParameterSetName = "Merge")]
     [string[]]$InstallHelperDirectory,
 
     [Parameter(ParameterSetName = "Purge")]
@@ -501,21 +551,11 @@ function Update-InstallHelperRevision {
     # removal visible instead of leaving a stale count behind.
     param ([string]$Directory)
 
+    # Created when absent, not just updated: a launcher that has never installed a game has no
+    # Revision.json, and merge still needs one for the helper's view to agree with the
+    # revision stamped into the .egi it just wrote.
     $path = Join-Path $Directory "Revision.json"
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        return $false
-    }
-
-    $number = 0
-    try {
-        $current = (Read-TextFileWithBom -Path $path).Text | ConvertFrom-Json
-        if ($current -and $null -ne $current.number) {
-            $number = [int64]$current.number
-        }
-    }
-    catch {
-        $number = 0
-    }
+    $number = Get-InstallHelperRevisionNumber -Directory $Directory
 
     $text = '{"timestamp":' + [DateTime]::UtcNow.Ticks + ',"number":' + ($number + 1) + '}'
     Write-TextFileWithBom -Path $path -Text $text -HasBom $false
@@ -913,6 +953,265 @@ function Invoke-Purge {
 }
 
 # ---------------------------------------------------------------------------
+# Merge helpers
+# ---------------------------------------------------------------------------
+
+function Resolve-InstallRoot {
+    # Accepts the install folder itself, or any file or subfolder inside it -- pointing at the
+    # game executable is the natural thing to do -- and walks up to the .egstore marker.
+    param ([string]$Path)
+
+    $current = $Path
+    if (Test-Path -LiteralPath $current -PathType Leaf) {
+        $current = Split-Path -Path $current -Parent
+    }
+
+    for ($depth = 0; $depth -lt 32; $depth++) {
+        if ([string]::IsNullOrWhiteSpace($current)) {
+            break
+        }
+        if (Test-Path -LiteralPath (Join-Path $current ".egstore") -PathType Container) {
+            return $current
+        }
+
+        $parent = Split-Path -Path $current -Parent
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
+    }
+
+    return $null
+}
+
+function Expand-ZlibBytes {
+    # A zlib stream is a 2-byte header, raw deflate, then an adler32 checksum. .NET only
+    # exposes raw deflate, so the header is skipped and the trailing checksum ignored.
+    param ([byte[]]$Bytes)
+
+    if ($Bytes.Length -lt 3) {
+        return $null
+    }
+
+    $source = $null
+    $deflate = $null
+    $output = $null
+    try {
+        $source = New-Object System.IO.MemoryStream(, $Bytes)
+        $source.Position = 2
+        $deflate = New-Object System.IO.Compression.DeflateStream($source, [System.IO.Compression.CompressionMode]::Decompress)
+        $output = New-Object System.IO.MemoryStream
+        $deflate.CopyTo($output)
+        return $output.ToArray()
+    }
+    catch {
+        return $null
+    }
+    finally {
+        if ($deflate) { $deflate.Dispose() }
+        if ($output) { $output.Dispose() }
+        if ($source) { $source.Dispose() }
+    }
+}
+
+function Read-FString {
+    # Unreal string: int32 count then the characters, the count including the terminating
+    # null. A negative count means the payload is UTF-16 rather than UTF-8.
+    param ([byte[]]$Buffer, [ref]$Position)
+
+    $p = $Position.Value
+    if (($p + 4) -gt $Buffer.Length) {
+        return $null
+    }
+
+    $length = [BitConverter]::ToInt32($Buffer, $p)
+    $p += 4
+
+    if ($length -eq 0) {
+        $Position.Value = $p
+        return ""
+    }
+
+    if ($length -gt 0) {
+        if (($p + $length) -gt $Buffer.Length) {
+            return $null
+        }
+        $text = [System.Text.Encoding]::UTF8.GetString($Buffer, $p, $length - 1)
+        $p += $length
+    }
+    else {
+        $count = -$length
+        if (($p + ($count * 2)) -gt $Buffer.Length) {
+            return $null
+        }
+        $text = [System.Text.Encoding]::Unicode.GetString($Buffer, $p, ($count - 1) * 2)
+        $p += $count * 2
+    }
+
+    $Position.Value = $p
+    return $text
+}
+
+function Read-BuildManifestMeta {
+    # Reads the identity block out of the manifest that ships inside .egstore. Only the
+    # leading metadata is needed (app name, build version, launch executable), so the chunk
+    # and file lists that follow it are left unread.
+    param ([string]$Path)
+
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+    }
+    catch {
+        return $null
+    }
+
+    if ($bytes.Length -lt 8) {
+        return $null
+    }
+
+    # Manifests predating the binary format are plain JSON.
+    if ($bytes[0] -eq 0x7B) {
+        try {
+            $json = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+        }
+        catch {
+            return $null
+        }
+        return [pscustomobject]@{
+            AppName       = $json.AppNameString
+            BuildVersion  = $json.BuildVersionString
+            LaunchExe     = $json.LaunchExeString
+            LaunchCommand = $json.LaunchCommand
+        }
+    }
+
+    if ([BitConverter]::ToUInt32($bytes, 0) -ne 0x44BEC00C) {
+        return $null
+    }
+
+    $headerSize = [BitConverter]::ToUInt32($bytes, 4)
+    if ($headerSize -lt 37 -or $headerSize -gt $bytes.Length) {
+        return $null
+    }
+
+    $storedAs = $bytes[36]
+    $payload = New-Object byte[] ($bytes.Length - $headerSize)
+    [Array]::Copy($bytes, $headerSize, $payload, 0, $payload.Length)
+
+    if (($storedAs -band 0x01) -ne 0) {
+        $payload = Expand-ZlibBytes -Bytes $payload
+        if ($null -eq $payload) {
+            return $null
+        }
+    }
+
+    if ($payload.Length -lt 14) {
+        return $null
+    }
+
+    # ManifestMeta: uint32 size, uint8 version, int32 feature level, uint8 bIsFileData,
+    # uint32 AppID, then the strings.
+    $position = 14
+    $appName = Read-FString -Buffer $payload -Position ([ref]$position)
+    $buildVersion = Read-FString -Buffer $payload -Position ([ref]$position)
+    $launchExe = Read-FString -Buffer $payload -Position ([ref]$position)
+    $launchCommand = Read-FString -Buffer $payload -Position ([ref]$position)
+
+    if ([string]::IsNullOrWhiteSpace($appName)) {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        AppName       = $appName
+        BuildVersion  = $buildVersion
+        LaunchExe     = $launchExe
+        LaunchCommand = $launchCommand
+    }
+}
+
+function Read-ManifestCompanion {
+    # The .mancpn beside each manifest carries the catalog identity that ties the install to
+    # the account's entitlement. Without it the launcher cannot match the folder to a title.
+    param ([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        $json = (Read-TextFileWithBom -Path $Path).Text | ConvertFrom-Json
+    }
+    catch {
+        return $null
+    }
+
+    if (-not $json -or [string]::IsNullOrWhiteSpace($json.CatalogItemId)) {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        AppName          = $json.AppName
+        CatalogItemId    = $json.CatalogItemId
+        CatalogNamespace = $json.CatalogNamespace
+    }
+}
+
+function Get-InstallHelperRevisionNumber {
+    param ([string]$Directory)
+
+    $path = Join-Path $Directory "Revision.json"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return 0
+    }
+
+    try {
+        $current = (Read-TextFileWithBom -Path $path).Text | ConvertFrom-Json
+        if ($current -and $null -ne $current.number) {
+            return [int64]$current.number
+        }
+    }
+    catch {
+        return 0
+    }
+
+    return 0
+}
+
+function New-EoshRevision {
+    # Epic stores this as a 16-hex .NET tick count followed by the 16-hex revision number
+    # that the helper's Revision.json carries.
+    param ([int64]$Number)
+
+    return ("{0:X16}{1:X16}" -f [DateTime]::UtcNow.Ticks, $Number)
+}
+
+function Measure-InstallSize {
+    param ([string]$InstallRoot)
+
+    $total = 0
+    foreach ($file in @(Get-ChildItem -LiteralPath $InstallRoot -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if ($file.FullName -match '\\\.egstore\\') {
+            continue
+        }
+        $total += $file.Length
+    }
+    return $total
+}
+
+function Set-JsonProperty {
+    # ConvertFrom-Json objects only accept assignment to properties that already exist, so a
+    # missing one is added rather than silently dropped.
+    param ($Object, [string]$Name, $Value)
+
+    if ($Object.PSObject.Properties.Name -contains $Name) {
+        $Object.$Name = $Value
+    }
+    else {
+        Add-Member -InputObject $Object -MemberType NoteProperty -Name $Name -Value $Value -Force
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Purge mode
 # ---------------------------------------------------------------------------
 
@@ -967,6 +1266,436 @@ if ($PSCmdlet.ParameterSetName -eq "Purge") {
     Invoke-Purge -AppName $AppName -EpicDataPath $epicDataPath -ManifestDirectory $ManifestDirectory `
         -LauncherInstalledDat $LauncherInstalledDat -InstallHelperDirectories $helperDirectories `
         -BackupDirectory $BackupDirectory -NoBackup $NoBackup.IsPresent -ClearWebCache $ClearWebCache.IsPresent
+
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Merge mode
+# ---------------------------------------------------------------------------
+
+function Invoke-Merge {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [string]$InstallRoot,
+        [string]$ManifestDirectory,
+        [string]$LauncherInstalledDat,
+        [string]$InstallHelperDirectory,
+        [string]$FromBackup,
+        [string]$DisplayNameOverride,
+        [string]$BackupDirectory,
+        [bool]$NoBackup,
+        [bool]$AllowExisting
+    )
+
+    $egstore = Join-Path $InstallRoot ".egstore"
+    $manifestFiles = @(Get-ChildItem -LiteralPath $egstore -Filter "*.manifest" -File -Force -ErrorAction SilentlyContinue)
+    if ($manifestFiles.Count -eq 0) {
+        Stop-WithMessage "No build manifest inside '$egstore'. The copy is missing the file the launcher identifies an install by."
+    }
+
+    $backupItems = @()
+    $backupEgis = @()
+    if (-not [string]::IsNullOrWhiteSpace($FromBackup)) {
+        if (-not (Test-Path -LiteralPath $FromBackup -PathType Container)) {
+            Stop-WithMessage "Backup directory not found: $FromBackup"
+        }
+        $backupItems = @(Get-ChildItem -LiteralPath (Join-Path $FromBackup "Manifests") -Filter "*.item" -File -Force -ErrorAction SilentlyContinue)
+        $backupEgis = @(Get-ChildItem -LiteralPath (Join-Path $FromBackup "InstalledItems") -Filter "*.egi" -File -Force -ErrorAction SilentlyContinue)
+        if ($backupItems.Count -eq 0 -and $backupEgis.Count -eq 0) {
+            Stop-WithMessage "No .item or .egi records under '$FromBackup'. Point -FromBackup at a folder written by -Purge."
+        }
+    }
+
+    $installSize = Measure-InstallSize -InstallRoot $InstallRoot
+    $revisionNumber = (Get-InstallHelperRevisionNumber -Directory $InstallHelperDirectory) + 1
+    $revision = New-EoshRevision -Number $revisionNumber
+
+    $planned = New-Object System.Collections.Generic.List[object]
+    $skipped = New-Object System.Collections.Generic.List[string]
+
+    foreach ($manifestFile in $manifestFiles) {
+        $id = [System.IO.Path]::GetFileNameWithoutExtension($manifestFile.Name)
+
+        $backupItem = @($backupItems | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -eq $id })
+        $backupEgi = @($backupEgis | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) -eq $id })
+
+        if ($backupItem.Count -gt 0 -or $backupEgi.Count -gt 0) {
+            # Exact restore: the records Epic itself wrote, repointed at this folder. Anything
+            # synthesis has to guess (tags, components, CDN URLs) survives intact.
+            $itemObject = $null
+            $egiObject = $null
+            $appName = $id
+            $version = ""
+
+            if ($backupItem.Count -gt 0) {
+                $itemObject = (Read-TextFileWithBom -Path $backupItem[0].FullName).Text | ConvertFrom-Json
+                Set-JsonProperty -Object $itemObject -Name "InstallLocation" -Value $InstallRoot
+                Set-JsonProperty -Object $itemObject -Name "ManifestLocation" -Value $egstore
+                Set-JsonProperty -Object $itemObject -Name "CompleteManifestPath" -Value (Join-Path $egstore "$id.manifest")
+                Set-JsonProperty -Object $itemObject -Name "PendingManifestPath" -Value (Join-Path $egstore "Pending\$id.manifest")
+                Set-JsonProperty -Object $itemObject -Name "StagingLocation" -Value (Join-Path $egstore "bps")
+                Set-JsonProperty -Object $itemObject -Name "bIsIncompleteInstall" -Value $false
+                Set-JsonProperty -Object $itemObject -Name "MandatoryAppFolderName" -Value (Split-Path -Path $InstallRoot -Leaf)
+                $appName = $itemObject.AppName
+                $version = $itemObject.AppVersionString
+            }
+
+            if ($backupEgi.Count -gt 0) {
+                $egiObject = (Read-TextFileWithBom -Path $backupEgi[0].FullName).Text | ConvertFrom-Json
+                $payloadProperty = @($egiObject.PSObject.Properties | Where-Object { $_.Name -match '^v\d+$' })
+                if ($payloadProperty.Count -gt 0) {
+                    $payload = $payloadProperty[0].Value
+                    Set-JsonProperty -Object $payload -Name "dir" -Value $InstallRoot
+                    Set-JsonProperty -Object $payload -Name "metaDir" -Value $egstore
+                    Set-JsonProperty -Object $payload -Name "manifestPath" -Value (Join-Path $egstore "$id.manifest")
+                    Set-JsonProperty -Object $payload -Name "pendingManifestPath" -Value (Join-Path $egstore "Pending\$id.manifest")
+                    Set-JsonProperty -Object $payload -Name "state" -Value "Installed"
+                    Set-JsonProperty -Object $payload -Name "revision" -Value $revision
+                    if ([string]::IsNullOrWhiteSpace($appName)) { $appName = $payload.artifactId }
+                    if ([string]::IsNullOrWhiteSpace($version) -and $payload.manifestData) { $version = $payload.manifestData.version }
+                }
+            }
+
+            # Only the application itself belongs in the library list -- Epic does not list a
+            # title's content entries there, and adding them would show phantom library tiles.
+            $libraryEntry = $null
+            $namespace = ""
+            $catalogItemId = ""
+            if ($itemObject) {
+                $namespace = $itemObject.CatalogNamespace
+                $catalogItemId = $itemObject.CatalogItemId
+            }
+            if ([string]::IsNullOrWhiteSpace($namespace) -and $egiObject) {
+                $payloadProperty = @($egiObject.PSObject.Properties | Where-Object { $_.Name -match '^v\d+$' })
+                if ($payloadProperty.Count -gt 0) {
+                    $namespace = $payloadProperty[0].Value.sandboxId
+                    $catalogItemId = $payloadProperty[0].Value.itemId
+                }
+            }
+
+            if (($null -eq $itemObject -or $itemObject.bIsApplication) -and -not [string]::IsNullOrWhiteSpace($catalogItemId)) {
+                $libraryEntry = [pscustomobject]@{
+                    InstallLocation = $InstallRoot
+                    NamespaceId     = $namespace
+                    ItemId          = $catalogItemId
+                    ArtifactId      = $appName
+                    AppVersion      = $version
+                    AppName         = $appName
+                }
+            }
+
+            $planned.Add([pscustomobject]@{
+                Id      = $id
+                AppName = $appName
+                Version = $version
+                Source  = "backup"
+                Item    = $itemObject
+                Egi     = $egiObject
+                Entry   = $libraryEntry
+            })
+            continue
+        }
+
+        # Synthesis: rebuild the records from what the copy itself carries.
+        $meta = Read-BuildManifestMeta -Path $manifestFile.FullName
+        if ($null -eq $meta) {
+            $skipped.Add("$id (build manifest could not be read)")
+            continue
+        }
+
+        $companion = Read-ManifestCompanion -Path (Join-Path $egstore "$id.mancpn")
+        if ($null -eq $companion) {
+            # Content and DLC entries ship without a .mancpn, so their catalog identity is
+            # unknown. The launcher offers those separately once the base game is adopted.
+            $skipped.Add("$($meta.AppName) (no .mancpn -- catalog identity unknown)")
+            continue
+        }
+
+        $displayText = $DisplayNameOverride
+        if ([string]::IsNullOrWhiteSpace($displayText)) {
+            $displayText = $meta.AppName
+        }
+
+        $item = [ordered]@{
+            FormatVersion               = 0
+            EoshRevision                = $revision
+            bIsIncompleteInstall        = $false
+            LaunchCommand               = $meta.LaunchCommand
+            LaunchExecutable            = $meta.LaunchExe
+            ManifestLocation            = $egstore
+            CompleteManifestPath        = (Join-Path $egstore "$id.manifest")
+            PendingManifestPath         = (Join-Path $egstore "Pending\$id.manifest")
+            ManifestHash                = ""
+            bIsApplication              = $true
+            bIsExecutable               = $true
+            bIsManaged                  = $false
+            bNeedsValidation            = $false
+            bRequiresAuth               = $true
+            bAllowMultipleInstances     = $false
+            bCanRunOffline              = $false
+            bAllowUriCmdArgs            = $false
+            bLaunchElevated             = $false
+            BaseURLs                    = @()
+            BuildLabel                  = ""
+            AppCategories               = @("games", "applications")
+            ChunkDbs                    = @()
+            CompatibleApps              = @()
+            DisplayName                 = $displayText
+            InstallationGuid            = $id
+            InstallLocation             = $InstallRoot
+            InstallSessionId            = ([Guid]::NewGuid().ToString("N").ToUpperInvariant())
+            InstallTags                 = @()
+            InstallComponents           = @()
+            HostInstallationGuid        = ""
+            PrereqSHA1Hash              = ""
+            LastPrereqSucceededSHA1Hash = ""
+            StagingLocation             = (Join-Path $egstore "bps")
+            TechnicalType               = "games,applications"
+            InstallSize                 = $installSize
+            MainWindowProcessName       = ""
+            ProcessNames                = @()
+            BackgroundProcessNames      = @()
+            IgnoredProcessNames         = @()
+            DlcProcessNames             = @()
+            MandatoryAppFolderName      = (Split-Path -Path $InstallRoot -Leaf)
+            OwnershipToken              = "false"
+            SidecarConfigRevision       = 0
+            SidecarDeploymentId         = ""
+            PreloadState                = 0
+            CatalogNamespace            = $companion.CatalogNamespace
+            CatalogItemId               = $companion.CatalogItemId
+            AppName                     = $meta.AppName
+            AppVersionString            = $meta.BuildVersion
+            MainGameCatalogNamespace    = ""
+            MainGameCatalogItemId       = ""
+            MainGameAppName             = ""
+            AllowedUriEnvVars           = @()
+        }
+
+        $egi = [ordered]@{
+            v4 = [ordered]@{
+                installationId      = $id
+                state               = "Installed"
+                revision            = $revision
+                dir                 = $InstallRoot
+                metaDir             = $egstore
+                manifestPath        = (Join-Path $egstore "$id.manifest")
+                pendingManifestPath = (Join-Path $egstore "Pending\$id.manifest")
+                platform            = "Windows"
+                sandboxId           = $companion.CatalogNamespace
+                itemId              = $companion.CatalogItemId
+                artifactId          = $meta.AppName
+                tags                = @()
+                pendingTags         = @()
+                stagedVersion       = ""
+                manifestData        = [ordered]@{
+                    version        = $meta.BuildVersion
+                    launchCommand  = $meta.LaunchCommand
+                    launchExe      = $meta.LaunchExe
+                    prereqSHA1Hash = ""
+                    buildSize      = $installSize
+                }
+                pendingManifestData = [ordered]@{
+                    version        = ""
+                    launchCommand  = ""
+                    launchExe      = ""
+                    prereqSHA1Hash = ""
+                    buildSize      = 0
+                }
+                manifestUris        = @()
+            }
+        }
+
+        $planned.Add([pscustomobject]@{
+            Id      = $id
+            AppName = $meta.AppName
+            Version = $meta.BuildVersion
+            Source  = "synthesised"
+            Item    = $item
+            Egi     = $egi
+            Entry   = [pscustomobject]@{
+                InstallLocation = $InstallRoot
+                NamespaceId     = $companion.CatalogNamespace
+                ItemId          = $companion.CatalogItemId
+                ArtifactId      = $meta.AppName
+                AppVersion      = $meta.BuildVersion
+                AppName         = $meta.AppName
+            }
+            LaunchExe = $meta.LaunchExe
+        })
+    }
+
+    foreach ($note in $skipped) {
+        Write-Warning "Skipped $note"
+    }
+
+    if ($planned.Count -eq 0) {
+        Stop-WithMessage "Nothing in '$egstore' could be turned into a launcher record. Run with -Verbose for detail."
+    }
+
+    # --- refuse to stack a second record on top of an existing one --------------------
+    if (-not $AllowExisting -and (Test-Path -LiteralPath $ManifestDirectory -PathType Container)) {
+        foreach ($existing in @(Get-ChildItem -LiteralPath $ManifestDirectory -Filter "*.item" -File -Force -ErrorAction SilentlyContinue)) {
+            $current = ConvertFrom-ManifestJson -Path $existing.FullName
+            if (-not $current) {
+                continue
+            }
+            foreach ($entry in $planned) {
+                if ($current.AppName -eq $entry.AppName -or $current.InstallationGuid -eq $entry.Id) {
+                    # Deliberately not covered by -Force: two records for one game is the exact
+                    # state that wedges the launcher into a stuck "Repair", so overriding it
+                    # takes its own switch rather than riding along with a process-check bypass.
+                    Stop-WithMessage "The launcher already has a record for '$($entry.AppName)' ($($existing.Name), installed at '$($current.InstallLocation)'). Merging on top would leave two records for one game -- the state that causes a stuck 'Repair'. Purge it first with -Purge -AppName '$($entry.AppName)', or pass -AllowDuplicate if you are certain."
+                }
+            }
+        }
+    }
+
+    foreach ($entry in $planned) {
+        $label = $entry.AppName
+        if ([string]::IsNullOrWhiteSpace($label)) { $label = $entry.Id }
+        Write-Host ("Adopt   {0}  version '{1}'  [{2}]" -f $label, $entry.Version, $entry.Source)
+
+        if ($entry.LaunchExe) {
+            $exePath = Join-Path $InstallRoot ($entry.LaunchExe -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+                Write-Warning "${label}: launch executable not found at $exePath -- the copy may be incomplete, and the launcher will want to repair it."
+            }
+        }
+    }
+
+    Write-Host ("Install location: {0}  ({1:N2} GB on disk)" -f $InstallRoot, ($installSize / 1GB))
+
+    if ($WhatIfPreference) {
+        Write-Host ""
+        Write-Host "Would write $($planned.Count) record(s). No changes were made."
+        return
+    }
+
+    if (-not $PSCmdlet.ShouldProcess($InstallRoot, "Register $($planned.Count) install record(s) with the Epic Games Launcher")) {
+        return
+    }
+
+    foreach ($directory in @($ManifestDirectory, $InstallHelperDirectory)) {
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+            New-Item -Path $directory -ItemType Directory -Force | Out-Null
+        }
+    }
+
+    foreach ($entry in $planned) {
+        if ($entry.Item) {
+            $itemPath = Join-Path $ManifestDirectory "$($entry.Id).item"
+            Write-TextFileWithBom -Path $itemPath -Text (ConvertTo-Json -InputObject $entry.Item -Depth 20) -HasBom $false
+        }
+        if ($entry.Egi) {
+            $egiPath = Join-Path $InstallHelperDirectory "$($entry.Id).egi"
+            Write-TextFileWithBom -Path $egiPath -Text (ConvertTo-Json -InputObject $entry.Egi -Depth 20) -HasBom $false
+        }
+    }
+
+    # --- library entry ----------------------------------------------------------------
+    if (-not [string]::IsNullOrWhiteSpace($LauncherInstalledDat)) {
+        $existingList = @()
+        $hasBom = $false
+
+        if (Test-Path -LiteralPath $LauncherInstalledDat -PathType Leaf) {
+            if (-not $NoBackup) {
+                Save-BackupCopy -Path $LauncherInstalledDat -BackupDirectory $BackupDirectory -Category "Edited"
+            }
+            $content = Read-TextFileWithBom -Path $LauncherInstalledDat
+            $hasBom = $content.HasBom
+            try {
+                $parsed = $content.Text | ConvertFrom-Json
+                if ($parsed -and $parsed.InstallationList) {
+                    $existingList = @($parsed.InstallationList)
+                }
+            }
+            catch {
+                $existingList = @()
+            }
+        }
+
+        foreach ($entry in $planned) {
+            if ($null -eq $entry.Entry) {
+                continue
+            }
+            $existingList = @($existingList | Where-Object { $_.AppName -ne $entry.Entry.AppName })
+            $existingList += $entry.Entry
+        }
+
+        $text = ConvertTo-Json -InputObject ([pscustomobject]@{ InstallationList = [object[]]$existingList }) -Depth 20
+        Write-TextFileWithBom -Path $LauncherInstalledDat -Text $text -HasBom $hasBom
+    }
+
+    Update-InstallHelperRevision -Directory $InstallHelperDirectory | Out-Null
+
+    Write-Host ""
+    Write-Host "Registered $($planned.Count) record(s). Start the Epic Games Launcher -- the title should show as installed."
+    if (@($planned | Where-Object { $_.Source -eq "synthesised" }).Count -gt 0) {
+        Write-Host "Records were rebuilt from the copy, so the launcher may run one verification pass before it lets you play."
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq "Merge") {
+    Assert-Administrator
+    Assert-LauncherNotRunning -AllowRunning $Force.IsPresent
+
+    if (-not (Test-Path -LiteralPath $Merge)) {
+        Stop-WithMessage "Path not found: $Merge"
+    }
+
+    $installRoot = Resolve-InstallRoot -Path $Merge
+    if (-not $installRoot) {
+        Stop-WithMessage "No .egstore folder at or above '$Merge'. That hidden folder is what the launcher identifies an install by, and its build manifest cannot be recreated from the game files. Copy the install again including hidden files, or reinstall through the launcher."
+    }
+
+    $epicDataPath = Get-EpicDataPath
+
+    if ([string]::IsNullOrWhiteSpace($ManifestDirectory)) {
+        if ([string]::IsNullOrWhiteSpace($epicDataPath)) {
+            Stop-WithMessage "Could not determine the Epic Games Launcher data directory. Pass -ManifestDirectory explicitly."
+        }
+        $ManifestDirectory = Join-Path $epicDataPath "Manifests"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($LauncherInstalledDat)) {
+        $LauncherInstalledDat = Get-LauncherInstalledDatPath -EpicDataPath $epicDataPath
+        if ([string]::IsNullOrWhiteSpace($LauncherInstalledDat)) {
+            $commonAppData = Get-CommonAppDataPath
+            if (-not [string]::IsNullOrWhiteSpace($commonAppData)) {
+                $LauncherInstalledDat = Join-Path $commonAppData "Epic\UnrealEngineLauncher\LauncherInstalled.dat"
+            }
+        }
+    }
+
+    if ($InstallHelperDirectory) {
+        $mergeHelperDirectory = $InstallHelperDirectory[0]
+    }
+    else {
+        # Game installs are tracked by the "Shared" helper; the other one is EOS's own
+        # components. Fall back to creating it, since a launcher that has never installed a
+        # game may not have the directory yet.
+        $epicRoot = Get-EpicRootPath -EpicDataPath $epicDataPath
+        if ([string]::IsNullOrWhiteSpace($epicRoot)) {
+            Stop-WithMessage "Could not determine the Epic root directory. Pass -InstallHelperDirectory explicitly."
+        }
+        $mergeHelperDirectory = Join-Path $epicRoot "EpicOnlineServicesShared\InstallHelper\InstalledItems"
+    }
+
+    if (-not $NoBackup -and [string]::IsNullOrWhiteSpace($BackupDirectory)) {
+        $backupRoot = $env:LOCALAPPDATA
+        if ([string]::IsNullOrWhiteSpace($backupRoot)) {
+            $backupRoot = [System.IO.Path]::GetTempPath()
+        }
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $BackupDirectory = Join-Path $backupRoot "Move-Fortnite\Merge\$stamp"
+    }
+
+    Invoke-Merge -InstallRoot $installRoot -ManifestDirectory $ManifestDirectory `
+        -LauncherInstalledDat $LauncherInstalledDat -InstallHelperDirectory $mergeHelperDirectory `
+        -FromBackup $FromBackup -DisplayNameOverride $DisplayName `
+        -BackupDirectory $BackupDirectory -NoBackup $NoBackup.IsPresent -AllowExisting $AllowDuplicate.IsPresent
 
     exit 0
 }
